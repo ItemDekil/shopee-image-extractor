@@ -4,41 +4,22 @@ import os
 import re
 import zipfile
 import requests
+import time
 
 from urllib.parse import urlparse
-from flask import (
-    Flask,
-    jsonify,
-    render_template,
-    request,
-    send_file
-)
+from flask import Flask, jsonify, render_template, request, send_file
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeout
-
 
 app = Flask(__name__)
 
 MAX_IMAGES = 40
 
-ALLOWED_HOSTS = (
-    "shopee.co.id",
-    "shopee.com",
-    "shope.ee"
-)
+ALLOWED_HOSTS = ("shopee.co.id", "shopee.com", "shope.ee")
+IMAGE_HOSTS = ("susercontent.com", "shopee.co.id")
 
-IMAGE_HOSTS = (
-    "susercontent.com",
-    "shopee.co.id"
-)
-
-
-# =========================
-# VALIDASI DOMAIN
-# =========================
 
 def host_allowed(host, allowed_hosts):
     host = (host or "").lower().rstrip(".")
-
     return any(
         host == domain or host.endswith("." + domain)
         for domain in allowed_hosts
@@ -48,14 +29,12 @@ def host_allowed(host, allowed_hosts):
 def valid_shopee_url(value):
     try:
         p = urlparse(value.strip())
-
         return (
             p.scheme in ("http", "https")
             and host_allowed(p.hostname, ALLOWED_HOSTS)
             and not p.username
             and not p.password
         )
-
     except Exception:
         return False
 
@@ -63,36 +42,25 @@ def valid_shopee_url(value):
 def valid_image_url(value):
     try:
         p = urlparse(value)
-
         return (
             p.scheme == "https"
             and host_allowed(p.hostname, IMAGE_HOSTS)
         )
-
     except Exception:
         return False
 
 
-# =========================
-# EKSTRAK GAMBAR PRODUK
-# =========================
-
 def extract_images(product_url):
-
     images = []
 
     with sync_playwright() as p:
-
         browser = p.chromium.launch(
             headless=True,
             args=["--no-sandbox"]
         )
 
         page = browser.new_page(
-            viewport={
-                "width": 1365,
-                "height": 900
-            },
+            viewport={"width": 1365, "height": 900},
             user_agent=(
                 "Mozilla/5.0 (X11; Linux x86_64) "
                 "AppleWebKit/537.36 "
@@ -101,14 +69,21 @@ def extract_images(product_url):
         )
 
         try:
-
-            response = page.goto(
+            page.goto(
                 product_url,
-                wait_until="domcontentloaded",
-                timeout=45000
+                wait_until="commit",
+                timeout=60000
             )
 
-            page.wait_for_timeout(5000)
+            try:
+                page.wait_for_load_state(
+                    "domcontentloaded",
+                    timeout=20000
+                )
+            except PlaywrightTimeout:
+                pass
+
+            page.wait_for_timeout(8000)
 
             final_url = page.url
 
@@ -117,43 +92,47 @@ def extract_images(product_url):
                     "Link dialihkan ke luar domain Shopee."
                 )
 
-            # Ambil semua URL gambar dari halaman
-            found = page.eval_on_selector_all(
-                "img",
-                """
-                els => els.map(e =>
-                    e.currentSrc || e.src
-                ).filter(Boolean)
-                """
-            )
+            # Baca semua sumber gambar dalam satu evaluasi.
+            found = []
 
-            # Ambil gambar utama dari metadata
-            meta = page.locator(
-                'meta[property="og:image"]'
-            )
+            for attempt in range(3):
+                try:
+                    found = page.evaluate("""
+                    () => {
+                        const result = [];
 
-            if meta.count():
-                image = meta.first.get_attribute("content")
+                        document.querySelectorAll("img").forEach(e => {
+                            const u = e.currentSrc || e.src;
+                            if (u) result.push(u);
+                        });
 
-                if image:
-                    found.insert(0, image)
+                        const meta = document.querySelector(
+                            'meta[property="og:image"]'
+                        );
 
-            # Ambil gambar dari background-image
-            backgrounds = page.eval_on_selector_all(
-                "[style*='background-image']",
-                """
-                els => els.map(e => {
-                    const bg = getComputedStyle(e).backgroundImage;
-                    const match = bg.match(/url\\(["']?(.*?)["']?\\)/);
-                    return match ? match[1] : null;
-                }).filter(Boolean)
-                """
-            )
+                        if (meta && meta.content) {
+                            result.unshift(meta.content);
+                        }
 
-            found.extend(backgrounds)
+                        document.querySelectorAll(
+                            "[style*='background-image']"
+                        ).forEach(e => {
+                            const bg = getComputedStyle(e).backgroundImage;
+                            const match = bg.match(/url\\\\(["']?(.*?)["']?\\\\)/);
+                            if (match) result.push(match[1]);
+                        });
+
+                        return result;
+                    }
+                    """)
+                    break
+
+                except Exception:
+                    if attempt == 2:
+                        raise
+                    page.wait_for_timeout(3000)
 
             for u in found:
-
                 if not isinstance(u, str):
                     continue
 
@@ -162,7 +141,7 @@ def extract_images(product_url):
 
                 if not (
                     re.search(
-                        r"\\.(jpg|jpeg|png|webp)(\\?|$)",
+                        r"\.(jpg|jpeg|png|webp)(\?|$)",
                         u,
                         re.I
                     )
@@ -180,51 +159,36 @@ def extract_images(product_url):
             return (
                 images,
                 final_url,
-                response.status if response else None
+                None
             )
 
         finally:
             browser.close()
 
 
-# =========================
-# HALAMAN UTAMA
-# =========================
-
 @app.get("/")
 def home():
-
     return render_template("index.html")
 
 
-# =========================
-# API EKSTRAK GAMBAR
-# =========================
-
 @app.post("/api/extract")
 def api_extract():
-
     data = request.get_json(silent=True) or {}
-
     url = (data.get("url") or "").strip()
 
     if not valid_shopee_url(url):
-
         return jsonify(
             error="Masukkan link produk Shopee yang valid."
         ), 400
 
     try:
-
         images, final_url, status = extract_images(url)
 
         if not images:
-
             return jsonify(
                 error=(
-                    "Foto belum ditemukan. "
-                    "Shopee mungkin membatasi akses otomatis "
-                    "atau meminta verifikasi."
+                    "Foto belum ditemukan. Shopee mungkin "
+                    "membatasi akses otomatis atau meminta verifikasi."
                 ),
                 final_url=final_url,
                 http_status=status,
@@ -238,29 +202,18 @@ def api_extract():
         )
 
     except PlaywrightTimeout:
-
         return jsonify(
             error="Waktu tunggu habis. Silakan coba lagi."
         ), 504
 
     except Exception as e:
-
         app.logger.exception("Extraction error")
+        return jsonify(error=str(e)), 502
 
-        return jsonify(
-            error=str(e)
-        ), 502
-
-
-# =========================
-# API DOWNLOAD ZIP
-# =========================
 
 @app.post("/api/download")
 def api_download():
-
     data = request.get_json(silent=True) or {}
-
     urls = data.get("images") or []
 
     if (
@@ -268,13 +221,9 @@ def api_download():
         or not urls
         or len(urls) > MAX_IMAGES
     ):
-
-        return jsonify(
-            error="Daftar gambar tidak valid."
-        ), 400
+        return jsonify(error="Daftar gambar tidak valid."), 400
 
     mem = io.BytesIO()
-
     added = 0
 
     with zipfile.ZipFile(
@@ -282,11 +231,8 @@ def api_download():
         "w",
         zipfile.ZIP_DEFLATED
     ) as z:
-
         for i, u in enumerate(urls, 1):
-
             try:
-
                 if not isinstance(u, str):
                     continue
 
@@ -314,10 +260,8 @@ def api_download():
                     continue
 
                 content = r.content
-
                 r.close()
 
-                # Batasi ukuran setiap gambar
                 if len(content) > 15 * 1024 * 1024:
                     continue
 
@@ -325,10 +269,8 @@ def api_download():
 
                 if "png" in content_type:
                     ext = ".png"
-
                 elif "webp" in content_type:
                     ext = ".webp"
-
                 elif "gif" in content_type:
                     ext = ".gif"
 
@@ -336,19 +278,14 @@ def api_download():
                     f"produk_{i:02d}{ext}",
                     content
                 )
-
                 added += 1
 
             except Exception:
                 continue
 
     if not added:
-
         return jsonify(
-            error=(
-                "Gambar tidak berhasil diunduh. "
-                "CDN mungkin menolak permintaan."
-            )
+            error="Gambar tidak berhasil diunduh. CDN mungkin menolak permintaan."
         ), 502
 
     mem.seek(0)
@@ -361,12 +298,7 @@ def api_download():
     )
 
 
-# =========================
-# JALANKAN SERVER
-# =========================
-
 if __name__ == "__main__":
-
     app.run(
         host="0.0.0.0",
         port=int(os.getenv("PORT", "8000"))
